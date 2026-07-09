@@ -154,6 +154,19 @@ function extractBody(msg: WAMessage): string {
   );
 }
 
+// Identifica mídia sem texto que o bot não consegue processar (imagem, áudio,
+// vídeo, documento, figurinha). Retorna null se não for o caso.
+function getUnsupportedMediaType(msg: WAMessage): string | null {
+  const m = msg.message;
+  if (!m) return null;
+  if (m.imageMessage && !m.imageMessage.caption) return "imagem";
+  if (m.videoMessage && !m.videoMessage.caption) return "vídeo";
+  if (m.audioMessage) return m.audioMessage.ptt ? "áudio" : "arquivo de áudio";
+  if (m.documentMessage) return "documento";
+  if (m.stickerMessage) return "figurinha";
+  return null;
+}
+
 function randomDelay(): number {
   return Math.floor(Math.random() * (DEBOUNCE_MAX_MS - DEBOUNCE_MIN_MS + 1)) + DEBOUNCE_MIN_MS;
 }
@@ -186,7 +199,12 @@ async function callMadieApi(
     return res.data;
   } catch (err) {
     if (axios.isAxiosError(err)) {
-      console.error(`[API ERROR] ${err.response?.status} – ${JSON.stringify(err.response?.data)}`);
+      if (err.response) {
+        console.error(`[API ERROR] ${err.response.status} – ${JSON.stringify(err.response.data)}`);
+      } else {
+        // Sem resposta HTTP nenhuma — erro de rede/timeout, não um erro da API em si
+        console.error(`[API ERROR] Sem resposta (${err.code ?? "?"}) – ${err.message}`);
+      }
     } else {
       console.error("[API ERROR]", err);
     }
@@ -434,7 +452,8 @@ async function handleMessage(msg: WAMessage): Promise<void> {
 
   const fromMe = msg.key.fromMe ?? false;
   const body   = extractBody(msg).trim();
-  if (!body) return;
+  const unsupportedMedia = !body ? getUnsupportedMediaType(msg) : null;
+  if (!body && !unsupportedMedia) return;
 
   const phone = normalizePhone(jid);
 
@@ -525,6 +544,17 @@ async function handleMessage(msg: WAMessage): Promise<void> {
 
   // Cliente respondeu — cancela qualquer timer de inatividade ativo
   clearInactivity(phone);
+
+  // Mídia sem texto (imagem/áudio/vídeo/documento/figurinha) — o bot não lê
+  // esse conteúdo. Avisa direto, sem passar pela IA nem pelo buffer.
+  if (unsupportedMedia) {
+    console.log(`[MSG] ${phone}: <${unsupportedMedia} sem legenda>`);
+    await sendText(
+      jid,
+      "Por aqui eu ainda não consigo ler imagens nem ouvir áudios 😊 Pode me contar em texto o que você precisa?"
+    ).catch(() => {});
+    return;
+  }
 
   // ── Buffer + debounce ────────────────────────────────────────────────────
   // Acumula mensagens e aguarda o delay antes de chamar a IA.
