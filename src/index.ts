@@ -1,61 +1,29 @@
-import makeWASocket, {
-  useMultiFileAuthState,
-  DisconnectReason,
-  isJidGroup,
-  fetchLatestBaileysVersion,
-  makeCacheableSignalKeyStore,
-  type WAMessage,
-} from "@whiskeysockets/baileys";
-import qrcode from "qrcode-terminal";
-import { Boom } from "@hapi/boom";
+import * as wppconnect from "@wppconnect-team/wppconnect";
+import { MessageType, SocketState, type Message, type Whatsapp } from "@wppconnect-team/wppconnect";
 import * as http from "http";
 import * as fs from "fs";
 import axios from "axios";
 import dotenv from "dotenv";
-import pino from "pino";
 
 dotenv.config();
 
-// ── Silencia ruído do libsignal ──────────────────────────────────────────────
-// A lib libsignal (usada internamente pelo Baileys) grava direto no console
-// via console.warn/error/info, ignorando o logger "silent" passado ao socket.
-// Essas mensagens (Bad MAC, "Closing session", etc.) são normais durante
-// renegociação de sessão de criptografia — o Baileys se recupera sozinho,
-// então só escondemos o ruído sem esconder erros nossos (que usam prefixo [X]).
-const LIBSIGNAL_NOISE = [
-  "Closing open session in favor of incoming prekey bundle",
-  "Failed to decrypt message with any known session",
-  "Session error:",
-  "Decrypted message with closed session.",
-  "Closing session:",
-];
-
-for (const method of ["warn", "error", "info"] as const) {
-  const original = console[method].bind(console);
-  console[method] = (...args: unknown[]) => {
-    const first = typeof args[0] === "string" ? args[0] : "";
-    if (LIBSIGNAL_NOISE.some((pattern) => first.startsWith(pattern))) return;
-    original(...args);
-  };
-}
-
 // ── Configurações ──────────────────────────────────────────────────────────
 
-const API_URL  = process.env.API_URL ?? "http://localhost:9000";
-const HTTP_PORT = parseInt(process.env.HTTP_PORT ?? "4000");
-const AUTH_DIR  = process.env.AUTH_DIR ?? "./wpp_auth";
-const MODE      = process.env.MODE ?? "DEV";
+const API_URL   = process.env.API_URL ?? "http://localhost:9000";
+const HTTP_PORT  = parseInt(process.env.HTTP_PORT ?? "4000");
+const AUTH_DIR   = process.env.AUTH_DIR ?? "./wpp_auth";
+const SESSION_NAME = process.env.WPP_SESSION_NAME ?? "bere-ia";
+const MODE       = process.env.MODE ?? "DEV";
 const DEV_NUMBER = process.env.DEV_NUMBER?.replace(/\D/g, "") ?? "";
 
-// Número que recebe alertas — aceita com ou sem sufixo (@c.us/@s.whatsapp.net)
+// Número que recebe alertas de erro de aplicação — aceita com ou sem sufixo
 const ALERT_PHONE_JID = (() => {
   const raw = (process.env.ALERT_PHONE ?? DEV_NUMBER).replace(/@.*$/, "").replace(/\D/g, "");
-  return raw ? `${raw}@s.whatsapp.net` : "";
+  return raw ? `${raw}@c.us` : "";
 })();
 
 const HEALTH_CHECK_INTERVAL_S = parseInt(process.env.HEALTH_CHECK_INTERVAL_S ?? "60");
 const PAUSE_TIMEOUT_MIN       = parseInt(process.env.PAUSE_TIMEOUT_MIN ?? "2880");
-const ESCALATION_REMINDER_MIN = parseInt(process.env.ESCALATION_REMINDER_MIN ?? "45");
 const END_WORD  = (process.env.END_WORD  ?? "finalizamos seu atendimento!").toLowerCase();
 const PAUSE_WORD = (process.env.PAUSE_WORD ?? "oii").toLowerCase();
 const INACTIVITY_WARN_MIN  = parseInt(process.env.INACTIVITY_WARN_MIN  ?? "15");
@@ -95,18 +63,10 @@ function saveConfig(): void {
   }
 }
 
-// ── Tipo do socket ─────────────────────────────────────────────────────────
-
-type WASocket = ReturnType<typeof makeWASocket>;
-
 // ── Estado em memória ──────────────────────────────────────────────────────
 
 const pausedPhones = new Set<string>();
 const pauseTimers: Record<string, ReturnType<typeof setTimeout>> = {};
-
-const escalationTime: Record<string, number> = {};
-const reminderSent = new Set<string>();
-let consolidatedReminderTimer: ReturnType<typeof setTimeout> | null = null;
 
 const inactivityTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 const inactivityStage: Record<string, 1 | 2> = {};
@@ -115,56 +75,76 @@ const lastInteraction: Record<string, { text: string; ts: number }> = {};
 
 const messageBuffer: Record<string, string[]> = {};
 const debounceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
-const DEBOUNCE_MIN_MS = 5000;
-const DEBOUNCE_MAX_MS = 10000;
+const DEBOUNCE_MIN_MS = 3000;
+const DEBOUNCE_MAX_MS = 7000;
 
 // IDs de mensagens enviadas automaticamente pelo bot.
-// Usados para ignorar o eco que o Baileys dispara via messages.upsert
-// quando a gente mesmo envia uma mensagem (fromMe: true).
+// Usados para distinguir, em onAnyMessage, o que o bot mandou (ignorar) do
+// que o atendente digitou manualmente (processar comandos).
 const botSentIds = new Set<string>();
 
 let apiHealthy = true;
 let healthCheckStarted = false;
 
-// Socket ativo (null enquanto desconectado)
-let sock: WASocket | null = null;
+// Cliente wppconnect ativo (null enquanto desconectado)
+let client: Whatsapp | null = null;
+let starting = false;
+let reconnectScheduled = false;
+
+// Incrementada a cada tentativa de conexão. Se um create() pendente resolver
+// "atrasado" (depois que outra reconexão já foi agendada/iniciada), a chamada
+// original percebe pela geração e descarta o cliente em vez de duplicar sessão.
+let startGeneration = 0;
+
+// Único ponto que agenda reconexão — idempotente, evita agendar duas vezes
+// quando statusFind e a rejeição de create() disparam para a mesma falha.
+function scheduleReconnect(reason: string): void {
+  if (reconnectScheduled) return;
+  reconnectScheduled = true;
+  startGeneration++;
+  client = null;
+  starting = false;
+  console.log(`[BOT] Conexão encerrada (${reason}). Reconectando em 5s...`);
+  setTimeout(() => {
+    reconnectScheduled = false;
+    startBot().catch(console.error);
+  }, 5000);
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 function normalizePhone(jid: string): string {
-  // "5527999999999:12@s.whatsapp.net" → "5527999999999"
-  // "68122593738785@lid"             → "68122593738785"
-  const user = jid.split("@")[0].split(":")[0];
-  return user.replace(/\D/g, "");
+  return jid.split("@")[0].replace(/\D/g, "");
 }
 
 function phoneToJid(phone: string): string {
-  return `${phone}@s.whatsapp.net`;
+  return `${phone}@c.us`;
 }
 
-function extractBody(msg: WAMessage): string {
-  return (
-    msg.message?.conversation ??
-    msg.message?.extendedTextMessage?.text ??
-    msg.message?.imageMessage?.caption ??
-    msg.message?.videoMessage?.caption ??
-    msg.message?.buttonsResponseMessage?.selectedButtonId ??
-    msg.message?.listResponseMessage?.singleSelectReply?.selectedRowId ??
-    ""
-  );
+function extractBody(message: Message): string {
+  return (message.body || message.caption || "").trim();
 }
 
 // Identifica mídia sem texto que o bot não consegue processar (imagem, áudio,
 // vídeo, documento, figurinha). Retorna null se não for o caso.
-function getUnsupportedMediaType(msg: WAMessage): string | null {
-  const m = msg.message;
-  if (!m) return null;
-  if (m.imageMessage && !m.imageMessage.caption) return "imagem";
-  if (m.videoMessage && !m.videoMessage.caption) return "vídeo";
-  if (m.audioMessage) return m.audioMessage.ptt ? "áudio" : "arquivo de áudio";
-  if (m.documentMessage) return "documento";
-  if (m.stickerMessage) return "figurinha";
-  return null;
+function getUnsupportedMediaType(message: Message): string | null {
+  if (extractBody(message)) return null;
+  switch (message.type) {
+    case MessageType.IMAGE:
+      return "imagem";
+    case MessageType.VIDEO:
+      return "vídeo";
+    case MessageType.PTT:
+      return "áudio";
+    case MessageType.AUDIO:
+      return "arquivo de áudio";
+    case MessageType.DOCUMENT:
+      return "documento";
+    case MessageType.STICKER:
+      return "figurinha";
+    default:
+      return null;
+  }
 }
 
 function randomDelay(): number {
@@ -172,14 +152,14 @@ function randomDelay(): number {
 }
 
 async function sendText(jid: string, text: string): Promise<void> {
-  if (!sock) {
-    console.warn("[sendText] Envio ignorado — socket desconectado");
+  if (!client) {
+    console.warn("[sendText] Envio ignorado — cliente desconectado");
     return;
   }
   try {
-    const result = await sock.sendMessage(jid, { text });
-    if (result?.key?.id) {
-      botSentIds.add(result.key.id);
+    const result = await client.sendText(jid, text);
+    if (result?.id) {
+      botSentIds.add(result.id);
     }
   } catch (err) {
     console.error("[sendText] Falha ao enviar mensagem:", err);
@@ -213,6 +193,7 @@ async function callMadieApi(
 }
 
 // ── Health check ───────────────────────────────────────────────────────────
+// Único tipo de alerta enviado para ALERT_PHONE — erro real de aplicação.
 
 async function checkApiHealth(): Promise<void> {
   try {
@@ -295,34 +276,11 @@ function scheduleInactivity(jid: string, phone: string): void {
 }
 
 // ── Escalação ──────────────────────────────────────────────────────────────
-
-function scheduleConsolidatedReminder(): void {
-  if (!ALERT_PHONE_JID || ESCALATION_REMINDER_MIN <= 0) return;
-  if (consolidatedReminderTimer !== null) return;
-
-  consolidatedReminderTimer = setTimeout(async () => {
-    consolidatedReminderTimer = null;
-
-    const pending = [...pausedPhones].filter((p) => !reminderSent.has(p));
-    if (pending.length === 0) return;
-
-    pending.forEach((p) => reminderSent.add(p));
-    console.warn(`[ESC] Lembrete consolidado — ${pending.length} cliente(s) pendente(s)`);
-
-    const lines = pending.map((p) => `• +${p}`).join("\n");
-    const msg =
-      pending.length === 1
-        ? `Tem 1 cliente aguardando há mais de ${ESCALATION_REMINDER_MIN} minutos.\n\n${lines}`
-        : `Tem ${pending.length} clientes aguardando há mais de ${ESCALATION_REMINDER_MIN} minutos.\n\n${lines}`;
-
-    await sendText(ALERT_PHONE_JID, msg).catch((e) => console.error("[ESC] Erro no lembrete:", e));
-  }, ESCALATION_REMINDER_MIN * 60 * 1000);
-}
+// Pausa as respostas automáticas e agenda o auto-retorno — sem enviar
+// nenhum aviso para ALERT_PHONE (só erro de aplicação gera alerta).
 
 function pausePhone(phone: string): void {
   pausedPhones.add(phone);
-  escalationTime[phone] = Date.now();
-  reminderSent.delete(phone);
   clearInactivity(phone);
 
   if (pauseTimers[phone]) clearTimeout(pauseTimers[phone]);
@@ -333,15 +291,11 @@ function pausePhone(phone: string): void {
       console.log(`[ESC] Pausa expirada para ${phone} — encerrado automaticamente`);
     }, PAUSE_TIMEOUT_MIN * 60 * 1000);
   }
-
-  scheduleConsolidatedReminder();
 }
 
 function resumePhone(phone: string, silent = false): void {
   const jid = phoneToJid(phone);
   pausedPhones.delete(phone);
-  reminderSent.delete(phone);
-  delete escalationTime[phone];
 
   if (pauseTimers[phone]) {
     clearTimeout(pauseTimers[phone]);
@@ -359,7 +313,7 @@ function resumePhone(phone: string, silent = false): void {
 // ── Servidor HTTP ──────────────────────────────────────────────────────────
 
 async function resolveValidPhone(numero: string): Promise<string | null> {
-  if (!sock) return null;
+  if (!client) return null;
 
   const candidates = [numero];
   if (/^55\d{2}9\d{8}$/.test(numero)) {
@@ -368,8 +322,10 @@ async function resolveValidPhone(numero: string): Promise<string | null> {
 
   for (const candidate of candidates) {
     try {
-      const [result] = await sock.onWhatsApp(candidate);
-      if (result?.exists) return result.jid;
+      const profile = await client.checkNumberStatus(phoneToJid(candidate));
+      // Usa o JID canônico devolvido pela API (pode diferir do candidato,
+      // ex: ajuste do 9º dígito) em vez de reconstruir a partir do que enviamos.
+      if (profile?.numberExists) return profile.id._serialized;
     } catch {
       // Tenta próximo candidato
     }
@@ -402,7 +358,7 @@ function startHttpServer(): void {
             });
           }
 
-          if (!sock) {
+          if (!client) {
             return sendJson(503, { status: "error", message: "WhatsApp ainda não conectado." });
           }
 
@@ -441,69 +397,26 @@ function startHttpServer(): void {
   });
 }
 
-// ── Handler de mensagens ───────────────────────────────────────────────────
+// ── Handlers de mensagem ────────────────────────────────────────────────────
+// onMessage (wppconnect) só dispara para mensagens recebidas — nunca para o
+// que o próprio bot envia, então não precisa de filtro de eco aqui.
 
-async function handleMessage(msg: WAMessage): Promise<void> {
-  const jid = msg.key.remoteJid ?? "";
-  if (!jid) return;
-  if (isJidGroup(jid) || jid.includes("broadcast")) return;
-  if (!jid.endsWith("@s.whatsapp.net") && !jid.endsWith("@c.us") && !jid.endsWith("@lid")) return;
-  if (!msg.message) return;
+function shouldIgnore(message: Message): boolean {
+  if (message.isGroupMsg || message.broadcast) return true;
+  const jid = message.from ?? "";
+  if (!jid.endsWith("@c.us")) return true;
+  return false;
+}
 
-  const fromMe = msg.key.fromMe ?? false;
-  const body   = extractBody(msg).trim();
-  const unsupportedMedia = !body ? getUnsupportedMediaType(msg) : null;
+async function handleCustomerMessage(message: Message): Promise<void> {
+  if (shouldIgnore(message)) return;
+
+  const jid = message.from;
+  const body = extractBody(message);
+  const unsupportedMedia = !body ? getUnsupportedMediaType(message) : null;
   if (!body && !unsupportedMedia) return;
 
   const phone = normalizePhone(jid);
-
-  // ── Mensagens enviadas (atendente ou bot) ────────────────────────────────
-  if (fromMe) {
-    // Eco de mensagem automática do bot — ignorar
-    if (botSentIds.has(msg.key.id ?? "")) {
-      botSentIds.delete(msg.key.id!);
-      return;
-    }
-
-    // Mensagem digitada manualmente pelo atendente no WhatsApp
-    const bodyLower = body.toLowerCase().trim();
-
-    // !botoff — desativa o bot permanentemente para este número
-    if (bodyLower === "!botoff") {
-      if (!botConfig.blocked.includes(phone)) {
-        botConfig.blocked.push(phone);
-        saveConfig();
-      }
-      pausedPhones.delete(phone);
-      reminderSent.delete(phone);
-      delete escalationTime[phone];
-      if (pauseTimers[phone]) { clearTimeout(pauseTimers[phone]); delete pauseTimers[phone]; }
-      clearInactivity(phone);
-      console.log(`[BLOCKED] Bot desativado permanentemente para ${phone} pelo atendente`);
-      return;
-    }
-
-    if (!pausedPhones.has(phone)) {
-      // Bot ativo — atendente pode pausar com PAUSE_WORD
-      if (bodyLower.startsWith(PAUSE_WORD)) {
-        pausePhone(phone);
-        console.log(`[ESC] Bot pausado manualmente para ${phone} pelo atendente`);
-      }
-      return;
-    }
-
-    // Bot pausado — atendente encerra com END_WORD
-    if (bodyLower.startsWith(END_WORD)) {
-      resumePhone(phone);
-      console.log(`[ESC] Atendimento encerrado para ${phone} pelo atendente`);
-    } else {
-      // Atendente está respondendo — remove do lembrete pendente
-      reminderSent.add(phone);
-    }
-    return;
-  }
-
-  // ── Mensagem recebida do cliente ─────────────────────────────────────────
 
   // Bloqueado permanentemente via !botoff — ignora silenciosamente
   if (botConfig.blocked.includes(phone)) {
@@ -587,7 +500,7 @@ async function handleMessage(msg: WAMessage): Promise<void> {
       return;
     }
 
-    const { response, escalated, closed, approved } = result;
+    const { response, escalated, closed } = result;
 
     if (!response.trim()) {
       console.warn(`[BOT] Resposta vazia da API para ${phone} — envio ignorado`);
@@ -596,24 +509,9 @@ async function handleMessage(msg: WAMessage): Promise<void> {
 
     await sendText(jid, response);
 
-    if (approved && ALERT_PHONE_JID) {
-      await sendText(
-        ALERT_PHONE_JID,
-        `✅ Cliente aprovou!\n\n📱 +${phone}\n💬 _${combined}_`
-      ).catch(() => {});
-      console.log(`[APROVADO] Alerta enviado para ${phone}`);
-    }
-
     if (escalated) {
       pausePhone(phone);
       console.log(`[ESC] ${phone} escalado para atendimento humano`);
-
-      if (ALERT_PHONE_JID) {
-        await sendText(
-          ALERT_PHONE_JID,
-          `Novo cliente aguardando atendimento.\n\n📱 +${phone}\n💬 _${combined}_\n\nPara encerrar o atendimento e retomar o automático, envie *${END_WORD}* na conversa.`
-        ).catch(() => {});
-      }
     } else if (closed) {
       // Cliente se despediu — cancela inatividade e não agenda novos lembretes
       clearInactivity(phone);
@@ -624,77 +522,141 @@ async function handleMessage(msg: WAMessage): Promise<void> {
   }, randomDelay());
 }
 
-// ── Bot principal (Baileys) ────────────────────────────────────────────────
+async function handleAttendantMessage(message: Message): Promise<void> {
+  if (shouldIgnore(message)) return;
+
+  // Eco de mensagem automática do bot — ignorar
+  if (botSentIds.has(message.id)) {
+    botSentIds.delete(message.id);
+    return;
+  }
+
+  const body = extractBody(message);
+  if (!body) return;
+
+  const phone = normalizePhone(message.from);
+  const bodyLower = body.toLowerCase().trim();
+
+  // !botoff — desativa o bot permanentemente para este número
+  if (bodyLower === "!botoff") {
+    if (!botConfig.blocked.includes(phone)) {
+      botConfig.blocked.push(phone);
+      saveConfig();
+    }
+    pausedPhones.delete(phone);
+    if (pauseTimers[phone]) { clearTimeout(pauseTimers[phone]); delete pauseTimers[phone]; }
+    clearInactivity(phone);
+    console.log(`[BLOCKED] Bot desativado permanentemente para ${phone} pelo atendente`);
+    return;
+  }
+
+  if (!pausedPhones.has(phone)) {
+    // Bot ativo — atendente pode pausar com PAUSE_WORD
+    if (bodyLower.startsWith(PAUSE_WORD)) {
+      pausePhone(phone);
+      console.log(`[ESC] Bot pausado manualmente para ${phone} pelo atendente`);
+    }
+    return;
+  }
+
+  // Bot pausado — atendente encerra com END_WORD
+  if (bodyLower.startsWith(END_WORD)) {
+    resumePhone(phone);
+    console.log(`[ESC] Atendimento encerrado para ${phone} pelo atendente`);
+  }
+}
+
+// ── Bot principal (wppconnect) ───────────────────────────────────────────────
 
 async function startBot(): Promise<void> {
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-  const logger = pino({ level: "silent" });
+  if (starting || client) return;
+  starting = true;
+  const myGeneration = ++startGeneration;
 
-  sock = makeWASocket({
-    version,
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger),
-    },
-    logger,
-    browser: ["Bere IA", "Chrome", "10.0"],
-    markOnlineOnConnect: false,
-    shouldIgnoreJid: (jid) => isJidGroup(jid) || jid.includes("broadcast"),
-  });
+  // Durante o handshake inicial (antes de create() resolver), o wppconnect
+  // dispara vários status intermediários que soam como falha (ex:
+  // "disconnectedMobile" antes do primeiro pareamento) mas são normais.
+  // Só tratamos status como queda real depois de já termos conectado uma vez.
+  let connectedThisAttempt = false;
 
-  sock.ev.on("creds.update", saveCreds);
+  try {
+    const newClient = await wppconnect.create({
+      session: SESSION_NAME,
+      folderNameToken: AUTH_DIR,
+      headless: true,
+      // Sem isso, o wppconnect usa o Chrome instalado na máquina (se achar um)
+      // em vez do Chromium do próprio Puppeteer — e o Chrome "de verdade" pode
+      // ignorar headless dependendo de política/perfil, abrindo janela visível.
+      useChrome: false,
+      logQR: false,
+      autoClose: 0,
+      puppeteerOptions: { args: ["--no-sandbox", "--disable-setuid-sandbox"] },
+      catchQR: (_base64Qr, asciiQR) => {
+        console.log("\n[BOT] Escaneie o QR code abaixo com o WhatsApp:\n");
+        console.log(asciiQR);
+      },
+      statusFind: (status) => {
+        console.log(`[BOT] Status da sessão: ${status}`);
+        if (!connectedThisAttempt) return;
 
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+        const terminalFailures = ["browserClose", "disconnectedMobile", "serverClose", "qrReadError", "autocloseCalled"];
+        if (terminalFailures.includes(status)) {
+          scheduleReconnect(status);
+        }
+      },
+    });
 
-    if (qr) {
-      console.log("\n[BOT] Escaneie o QR code abaixo com o WhatsApp:\n");
-      qrcode.generate(qr, { small: true });
+    // Uma reconexão já foi agendada/iniciada enquanto esse create() estava
+    // pendente (ex: statusFind disparou antes dele resolver) — descarta esse
+    // cliente "atrasado" em vez de manter duas sessões abertas.
+    if (myGeneration !== startGeneration) {
+      newClient.close().catch(() => {});
+      return;
     }
 
-    if (connection === "close") {
-      const reason = (lastDisconnect?.error as Boom)?.output?.statusCode;
+    client = newClient;
+    connectedThisAttempt = true;
 
-      if (reason === DisconnectReason.loggedOut) {
-        console.log(
-          "[BOT] Sessão encerrada (logout). Delete a pasta de auth e escaneie o QR novamente."
-        );
-        sock = null;
-        return;
+    client.onStateChange((state) => {
+      console.log(`[BOT] Estado da conexão: ${state}`);
+      if (state === SocketState.CONFLICT) {
+        console.log("[BOT] Conflito de sessão (outra sessão aberta).");
+        client?.close().catch(() => {});
+        scheduleReconnect("CONFLICT");
       }
+    });
 
-      console.log(`[BOT] Conexão encerrada (código: ${reason}). Reconectando em 5s...`);
-      sock = null;
-      setTimeout(() => startBot().catch(console.error), 5000);
+    client.onMessage(async (message) => {
+      await handleCustomerMessage(message).catch((e) => console.error("[onMessage]", e));
+    });
+
+    client.onAnyMessage(async (message) => {
+      if (!message.fromMe) return;
+      await handleAttendantMessage(message).catch((e) => console.error("[onAnyMessage]", e));
+    });
+
+    starting = false;
+    console.log("[BOT] wppBereIa conectado ao WhatsApp! (wppconnect)");
+    console.log(`[BOT] Modo: ${MODE} | API: ${API_URL}`);
+    console.log(
+      `[BOT] Health check a cada ${HEALTH_CHECK_INTERVAL_S}s | Alerta de erro para: ${ALERT_PHONE_JID || "(não configurado)"}`
+    );
+    console.log(`[BOT] Palavra para pausar bot manualmente: "${PAUSE_WORD}"`);
+    console.log(`[BOT] Palavra para encerrar atendimento: "${END_WORD}"`);
+    console.log(
+      `[BOT] Inatividade: aviso em ${INACTIVITY_WARN_MIN}min, encerramento em +${INACTIVITY_CLOSE_MIN}min`
+    );
+
+    if (!healthCheckStarted) {
+      healthCheckStarted = true;
+      checkApiHealth();
+      setInterval(() => checkApiHealth(), HEALTH_CHECK_INTERVAL_S * 1000);
     }
-
-    if (connection === "open") {
-      console.log("[BOT] wppBereIa conectado ao WhatsApp! (Baileys)");
-      console.log(`[BOT] Modo: ${MODE} | API: ${API_URL}`);
-      console.log(
-        `[BOT] Health check a cada ${HEALTH_CHECK_INTERVAL_S}s | Alerta para: ${ALERT_PHONE_JID || "(não configurado)"}`
-      );
-      console.log(`[BOT] Palavra para pausar bot manualmente: "${PAUSE_WORD}"`);
-      console.log(`[BOT] Palavra para encerrar atendimento: "${END_WORD}"`);
-      console.log(
-        `[BOT] Inatividade: aviso em ${INACTIVITY_WARN_MIN}min, encerramento em +${INACTIVITY_CLOSE_MIN}min`
-      );
-
-      if (!healthCheckStarted) {
-        healthCheckStarted = true;
-        checkApiHealth();
-        setInterval(() => checkApiHealth(), HEALTH_CHECK_INTERVAL_S * 1000);
-      }
-    }
-  });
-
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const msg of messages) {
-      await handleMessage(msg).catch((e) => console.error("[messages.upsert]", e));
-    }
-  });
+  } catch (err) {
+    if (myGeneration !== startGeneration) return; // já tratado por outra via
+    console.error("[BOT] Erro ao iniciar conexão:", err);
+    scheduleReconnect("erro na inicialização");
+  }
 }
 
 // ── Entrypoint ─────────────────────────────────────────────────────────────

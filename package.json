@@ -1,7 +1,7 @@
 {
   "name": "wpp-bere-ia",
   "version": "2.0.0",
-  "description": "WhatsApp bridge para Berenice Sales AI (TypeScript + Baileys)",
+  "description": "WhatsApp bridge para Berenice Sales AI (TypeScript + wppconnect)",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -10,13 +10,9 @@
     "dev": "tsx src/index.ts"
   },
   "dependencies": {
-    "@hapi/boom": "^10.0.1",
-    "@types/qrcode-terminal": "^0.12.2",
-    "@whiskeysockets/baileys": "^6.7.23",
+    "@wppconnect-team/wppconnect": "^2.2.1",
     "axios": "^1.7.2",
-    "dotenv": "^16.4.5",
-    "pino": "^9.5.0",
-    "qrcode-terminal": "^0.12.0"
+    "dotenv": "^16.4.5"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
