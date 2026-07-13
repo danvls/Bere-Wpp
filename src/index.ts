@@ -121,14 +121,13 @@ function phoneToJid(phone: string): string {
   return `${phone}@c.us`;
 }
 
-function extractBody(message: Message): string {
-  return (message.body || message.caption || "").trim();
-}
-
-// Identifica mídia sem texto que o bot não consegue processar (imagem, áudio,
-// vídeo, documento, figurinha). Retorna null se não for o caso.
+// Identifica mídia que o bot não consegue processar (imagem, áudio, vídeo,
+// documento, figurinha) — sempre pelo TIPO da mensagem, nunca por body/caption
+// estarem vazios. Para tipos de mídia, `body` pode vir preenchido com dado
+// técnico (ex: base64) em vez de texto real — tratar isso como "texto do
+// cliente" fazia a IA opinar sobre um "arquivo" que não leu de verdade.
+// Retorna null se não for mídia (mensagem de texto normal).
 function getUnsupportedMediaType(message: Message): string | null {
-  if (extractBody(message)) return null;
   switch (message.type) {
     case MessageType.IMAGE:
       return "imagem";
@@ -145,6 +144,28 @@ function getUnsupportedMediaType(message: Message): string | null {
     default:
       return null;
   }
+}
+
+// Mensagem específica por tipo de mídia — mais natural do que sempre citar
+// "imagens e áudios" genericamente quando só um dos dois foi enviado.
+function unsupportedMediaReply(mediaType: string): string {
+  const cantDo: Record<string, string> = {
+    "imagem": "ver imagens",
+    "vídeo": "assistir vídeos",
+    "áudio": "ouvir áudios",
+    "arquivo de áudio": "ouvir áudios",
+    "documento": "abrir documentos",
+    "figurinha": "ver figurinhas",
+  };
+  const acao = cantDo[mediaType] ?? "processar esse tipo de arquivo";
+  return `Por aqui eu ainda não consigo ${acao} 😊 Pode me contar em texto o que você precisa?`;
+}
+
+// Só extrai texto de mensagens que não são mídia — para mídia, o corpo nunca
+// é tratado como texto do cliente (ver getUnsupportedMediaType acima).
+function extractBody(message: Message): string {
+  if (getUnsupportedMediaType(message)) return "";
+  return (message.body || message.caption || "").trim();
 }
 
 function randomDelay(): number {
@@ -412,8 +433,8 @@ async function handleCustomerMessage(message: Message): Promise<void> {
   if (shouldIgnore(message)) return;
 
   const jid = message.from;
+  const unsupportedMedia = getUnsupportedMediaType(message);
   const body = extractBody(message);
-  const unsupportedMedia = !body ? getUnsupportedMediaType(message) : null;
   if (!body && !unsupportedMedia) return;
 
   const phone = normalizePhone(jid);
@@ -462,10 +483,7 @@ async function handleCustomerMessage(message: Message): Promise<void> {
   // esse conteúdo. Avisa direto, sem passar pela IA nem pelo buffer.
   if (unsupportedMedia) {
     console.log(`[MSG] ${phone}: <${unsupportedMedia} sem legenda>`);
-    await sendText(
-      jid,
-      "Por aqui eu ainda não consigo ler imagens nem ouvir áudios 😊 Pode me contar em texto o que você precisa?"
-    ).catch(() => {});
+    await sendText(jid, unsupportedMediaReply(unsupportedMedia)).catch(() => {});
     return;
   }
 
