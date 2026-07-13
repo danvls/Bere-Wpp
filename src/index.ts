@@ -4,8 +4,18 @@ import * as http from "http";
 import * as fs from "fs";
 import axios from "axios";
 import dotenv from "dotenv";
+import { createLogger, transports } from "winston";
 
 dotenv.config();
+
+// O wppconnect loga internamente muita coisa (debug/http/info: "Exposing X
+// function", "Emitting Y event", etc). Isso não ajuda em produção — só os
+// nossos próprios logs ([MSG], [BOT], [API ERROR]...) importam. Passa um
+// logger próprio que só deixa passar erro/aviso reais.
+const wppconnectLogger = createLogger({
+  level: "warn",
+  transports: [new transports.Console()],
+});
 
 // ── Configurações ──────────────────────────────────────────────────────────
 
@@ -425,7 +435,10 @@ function startHttpServer(): void {
 function shouldIgnore(message: Message): boolean {
   if (message.isGroupMsg || message.broadcast) return true;
   const jid = message.from ?? "";
-  if (!jid.endsWith("@c.us")) return true;
+  // @lid é um identificador de privacidade que o WhatsApp usa cada vez mais
+  // no lugar do número real — precisa ser aceito, senão a mensagem some
+  // silenciosamente sem log nenhum.
+  if (!jid.endsWith("@c.us") && !jid.endsWith("@lid")) return true;
   return false;
 }
 
@@ -608,6 +621,7 @@ async function startBot(): Promise<void> {
       useChrome: false,
       logQR: false,
       autoClose: 0,
+      logger: wppconnectLogger,
       puppeteerOptions: { args: ["--no-sandbox", "--disable-setuid-sandbox"] },
       catchQR: (_base64Qr, asciiQR) => {
         console.log("\n[BOT] Escaneie o QR code abaixo com o WhatsApp:\n");

@@ -12,7 +12,8 @@
   "dependencies": {
     "@wppconnect-team/wppconnect": "^2.2.1",
     "axios": "^1.7.2",
-    "dotenv": "^16.4.5"
+    "dotenv": "^16.4.5",
+    "winston": "^3.19.0"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
