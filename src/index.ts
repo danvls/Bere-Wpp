@@ -749,6 +749,12 @@ async function startBot(): Promise<void> {
     // isDuplicateMessage cobre o caso de qualquer um dos dois disparar mais
     // de uma vez para o mesmo id.
     client.onMessage(async (message) => {
+      // Diagnóstico temporário — confirmar se o evento bruto do wppconnect
+      // chega pra mensagens seguintes do mesmo chat, ou se para de disparar.
+      console.log(
+        `[DEBUG onMessage] id=${message.id} type=${message.type} chatId=${JSON.stringify(message.chatId)} ` +
+        `from=${message.from}`
+      );
       if (isDuplicateMessage(String(message.id))) return;
       await handleCustomerMessage(message).catch((e) => console.error("[onMessage]", e));
     });
