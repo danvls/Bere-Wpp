@@ -699,6 +699,11 @@ async function startBot(): Promise<void> {
       // em vez do Chromium do próprio Puppeteer — e o Chrome "de verdade" pode
       // ignorar headless dependendo de política/perfil, abrindo janela visível.
       useChrome: false,
+      // Evita tentar travar numa versão específica do WhatsApp Web que não
+      // está no catálogo do wppconnect (gera o aviso inofensivo mas confuso
+      // "Version not available... using latest as fallback"). Deixando em
+      // branco, ele carrega direto a versão que o WhatsApp Web já serve.
+      whatsappVersion: "",
       logQR: false,
       autoClose: 0,
       logger: wppconnectLogger,
