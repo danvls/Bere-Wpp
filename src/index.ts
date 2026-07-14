@@ -738,17 +738,20 @@ async function startBot(): Promise<void> {
       }
     });
 
-    // Um único listener (onAnyMessage) pros dois fluxos — onMessage tem uma
-    // camada extra de processamento interna do wppconnect que atrasava a
-    // chegada de mensagens do cliente no console em comparação com as do
-    // atendente (que já usavam onAnyMessage).
-    client.onAnyMessage(async (message) => {
+    // onMessage some vezes não dispara pra mensagens de cliente (testado em
+    // produção — unificar em onAnyMessage fez o bot parar de receber
+    // mensagens por completo). Volta a usar os dois listeners separados;
+    // isDuplicateMessage cobre o caso de qualquer um dos dois disparar mais
+    // de uma vez para o mesmo id.
+    client.onMessage(async (message) => {
       if (isDuplicateMessage(String(message.id))) return;
-      if (message.fromMe) {
-        await handleAttendantMessage(message).catch((e) => console.error("[onAnyMessage]", e));
-      } else {
-        await handleCustomerMessage(message).catch((e) => console.error("[onAnyMessage]", e));
-      }
+      await handleCustomerMessage(message).catch((e) => console.error("[onMessage]", e));
+    });
+
+    client.onAnyMessage(async (message) => {
+      if (!message.fromMe) return;
+      if (isDuplicateMessage(String(message.id))) return;
+      await handleAttendantMessage(message).catch((e) => console.error("[onAnyMessage]", e));
     });
 
     starting = false;
