@@ -149,3 +149,7 @@ dist/
 .env
 tokens/
 wpp_auth
+
+# Estado local (whitelist DEV + números bloqueados) — não deve ser versionado
+# nem sobrescrito ao publicar uma nova versão no servidor.
+bot_config.json
