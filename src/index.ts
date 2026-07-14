@@ -432,9 +432,24 @@ function startHttpServer(): void {
 // onMessage (wppconnect) só dispara para mensagens recebidas — nunca para o
 // que o próprio bot envia, então não precisa de filtro de eco aqui.
 
+// Identifica a conversa (o cliente), não quem enviou a mensagem especificamente.
+// `from` costuma ser quem enviou (pode ser o próprio número do bot/atendente
+// quando fromMe é true) — `chatId` é o identificador da conversa em si, o
+// mesmo dos dois lados independente de quem mandou. Usar `from` no lugar de
+// `chatId` pra mensagens do atendente (fromMe) faz o bot tentar pausar o
+// número errado (o próprio, não o do cliente).
+function getChatJid(message: Message): string {
+  const chatId = message.chatId;
+  if (typeof chatId === "string") return chatId;
+  if (chatId && typeof chatId === "object" && "_serialized" in chatId) {
+    return (chatId as { _serialized: string })._serialized;
+  }
+  return message.from ?? "";
+}
+
 function shouldIgnore(message: Message): boolean {
   if (message.isGroupMsg || message.broadcast) return true;
-  const jid = message.from ?? "";
+  const jid = getChatJid(message);
   // @lid é um identificador de privacidade que o WhatsApp usa cada vez mais
   // no lugar do número real — precisa ser aceito, senão a mensagem some
   // silenciosamente sem log nenhum.
@@ -445,7 +460,7 @@ function shouldIgnore(message: Message): boolean {
 async function handleCustomerMessage(message: Message): Promise<void> {
   if (shouldIgnore(message)) return;
 
-  const jid = message.from;
+  const jid = getChatJid(message);
   const unsupportedMedia = getUnsupportedMediaType(message);
   const body = extractBody(message);
   if (!body && !unsupportedMedia) return;
@@ -565,7 +580,7 @@ async function handleAttendantMessage(message: Message): Promise<void> {
   const body = extractBody(message);
   if (!body) return;
 
-  const phone = normalizePhone(message.from);
+  const phone = normalizePhone(getChatJid(message));
   const bodyLower = body.toLowerCase().trim();
 
   // !botoff — desativa o bot permanentemente para este número
