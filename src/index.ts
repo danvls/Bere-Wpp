@@ -34,8 +34,8 @@ const ALERT_PHONE_JID = (() => {
 
 const HEALTH_CHECK_INTERVAL_S = parseInt(process.env.HEALTH_CHECK_INTERVAL_S ?? "60");
 const PAUSE_TIMEOUT_MIN       = parseInt(process.env.PAUSE_TIMEOUT_MIN ?? "2880");
-const END_WORD  = (process.env.END_WORD  ?? "finalizamos seu atendimento!").toLowerCase();
-const PAUSE_WORD = (process.env.PAUSE_WORD ?? "oii").toLowerCase();
+const END_WORD  = (process.env.END_WORD  ?? "finalizamos seu atendimento!").trim().toLowerCase();
+const PAUSE_WORD = (process.env.PAUSE_WORD ?? "oii").trim().toLowerCase();
 const INACTIVITY_WARN_MIN  = parseInt(process.env.INACTIVITY_WARN_MIN  ?? "15");
 const INACTIVITY_CLOSE_MIN = parseInt(process.env.INACTIVITY_CLOSE_MIN ?? "10");
 
@@ -591,6 +591,15 @@ async function handleCustomerMessage(message: Message): Promise<void> {
 }
 
 async function handleAttendantMessage(message: Message): Promise<void> {
+  // Diagnóstico temporário — mostra os dados brutos de toda mensagem enviada
+  // pelo próprio número (fromMe), pra achar por que PAUSE_WORD/END_WORD/!botoff
+  // às vezes não fazem efeito. Remover depois de confirmado o que está acontecendo.
+  console.log(
+    `[DEBUG fromMe] from=${message.from} chatId=${JSON.stringify(message.chatId)} ` +
+    `to=${message.to} body=${JSON.stringify(extractBody(message))} id=${message.id} ` +
+    `ignorado=${shouldIgnore(message)}`
+  );
+
   if (shouldIgnore(message)) return;
 
   // Eco de mensagem automática do bot — ignorar
