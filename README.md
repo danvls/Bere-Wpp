@@ -87,6 +87,17 @@ npm start
 `npm start` roda `dist/index.js` (compilado) diretamente — não recarrega
 sozinho, então reinicie o processo manualmente depois de um `npm run build`.
 
+## Primeiro contato
+
+A primeira mensagem de cada número recebe uma resposta padrão fixa (`FIRST_CONTACT_MESSAGE`
+em `src/index.ts`) — não passa pela IA, economiza chamada e padroniza a
+recepção. Direciona orçamento/pedido pro site, mas convida o cliente a tirar
+dúvida de tamanho por ali mesmo. Da segunda mensagem em diante, o fluxo
+normal com IA assume — o agente já foi instruído a não se apresentar de
+novo nem perguntar o nome logo de cara, já que a saudação inicial foi essa
+mensagem fixa. O controle de quem já recebeu fica em `bot_config.json`
+(`greeted`).
+
 ## Modo DEV — liberando números de teste
 
 Com `MODE=DEV`, o bot só responde ao `DEV_NUMBER` (fixo no `.env`) e a

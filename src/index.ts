@@ -47,17 +47,29 @@ const CONFIG_FILE = process.env.CONFIG_FILE ?? "./bot_config.json";
 interface BotConfig {
   dev_whitelist: string[]; // Números liberados no modo DEV via !dev
   blocked: string[];       // Números com bot desativado permanentemente via !botoff
+  greeted: string[];       // Números que já receberam a mensagem padrão de primeiro contato
 }
 
-let botConfig: BotConfig = { dev_whitelist: [], blocked: [] };
+let botConfig: BotConfig = { dev_whitelist: [], blocked: [], greeted: [] };
+
+// Mensagem fixa enviada automaticamente no primeiro contato de cada número —
+// não passa pela IA. Deixa claro que orçamento/pedido é pelo site, mas que
+// dúvidas de tamanho podem ser tiradas por aqui mesmo.
+const FIRST_CONTACT_MESSAGE = `Olá! Tudo bem? 😊
+
+Orçamentos, pedidos e demais informações estão disponíveis direto no nosso site: https://berenicepapelaria.com.br/
+
+Enviamos para todo o Brasil!
+
+Se precisar de ajuda pra escolher o tamanho ideal, é só nos contar o que você vai embalar que a gente te ajuda por aqui.`;
 
 function loadConfig(): void {
   try {
     if (fs.existsSync(CONFIG_FILE)) {
       const raw = fs.readFileSync(CONFIG_FILE, "utf-8");
-      botConfig = { dev_whitelist: [], blocked: [], ...JSON.parse(raw) };
+      botConfig = { dev_whitelist: [], blocked: [], greeted: [], ...JSON.parse(raw) };
       console.log(
-        `[CONFIG] Carregado: ${botConfig.dev_whitelist.length} na whitelist, ${botConfig.blocked.length} bloqueados`
+        `[CONFIG] Carregado: ${botConfig.dev_whitelist.length} na whitelist, ${botConfig.blocked.length} bloqueados, ${botConfig.greeted.length} já contatados`
       );
     }
   } catch (e) {
@@ -487,6 +499,16 @@ async function handleCustomerMessage(message: Message): Promise<void> {
   // Filtro DEV: aceita DEV_NUMBER (env) OU números na whitelist do JSON
   if (MODE === "DEV" && phone !== DEV_NUMBER && !botConfig.dev_whitelist.includes(phone)) {
     console.log(`[DEV] Ignorando número não autorizado: ${phone}`);
+    return;
+  }
+
+  // Primeiro contato: manda a mensagem padrão direto, sem passar pela IA.
+  // As próximas mensagens desse número seguem o fluxo normal (com IA).
+  if (!botConfig.greeted.includes(phone)) {
+    botConfig.greeted.push(phone);
+    saveConfig();
+    console.log(`[MSG] ${phone}: <primeiro contato — mensagem padrão enviada>`);
+    await sendText(jid, FIRST_CONTACT_MESSAGE).catch(() => {});
     return;
   }
 
