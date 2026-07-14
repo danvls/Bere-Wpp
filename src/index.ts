@@ -105,6 +105,24 @@ const DEBOUNCE_MAX_MS = 7000;
 // que o atendente digitou manualmente (processar comandos).
 const botSentIds = new Set<string>();
 
+// O wppconnect às vezes dispara onAnyMessage mais de uma vez pra mesma
+// mensagem (ex: numa atualização de status/ack) — sem isso, uma mensagem do
+// cliente duplicada entraria duas vezes no buffer e geraria duas respostas.
+const recentMessageIds = new Set<string>();
+const recentMessageIdsQueue: string[] = [];
+const RECENT_MESSAGE_IDS_MAX = 500;
+
+function isDuplicateMessage(id: string): boolean {
+  if (recentMessageIds.has(id)) return true;
+  recentMessageIds.add(id);
+  recentMessageIdsQueue.push(id);
+  if (recentMessageIdsQueue.length > RECENT_MESSAGE_IDS_MAX) {
+    const oldest = recentMessageIdsQueue.shift();
+    if (oldest) recentMessageIds.delete(oldest);
+  }
+  return false;
+}
+
 let apiHealthy = true;
 let healthCheckStarted = false;
 
@@ -141,6 +159,23 @@ function normalizePhone(jid: string): string {
 
 function phoneToJid(phone: string): string {
   return `${phone}@c.us`;
+}
+
+// Contatos "@lid" não têm número @c.us válido para reconstrução — WhatsApp
+// rejeita envio com "No LID for user" se tentarmos montar o JID a partir do
+// telefone puro. Guardamos o JID real (com o sufixo correto) visto na última
+// mensagem recebida de cada telefone, para reutilizar em envios proativos
+// (encerramento de atendimento, lembretes de inatividade etc.).
+const knownJids: Record<string, string> = {};
+
+function rememberJid(jid: string): string {
+  const phone = normalizePhone(jid);
+  knownJids[phone] = jid;
+  return phone;
+}
+
+function resolveJid(phone: string): string {
+  return knownJids[phone] ?? phoneToJid(phone);
 }
 
 // Identifica mídia que o bot não consegue processar (imagem, áudio, vídeo,
@@ -337,7 +372,7 @@ function pausePhone(phone: string): void {
 }
 
 function resumePhone(phone: string, silent = false): void {
-  const jid = phoneToJid(phone);
+  const jid = resolveJid(phone);
   pausedPhones.delete(phone);
 
   if (pauseTimers[phone]) {
@@ -477,7 +512,7 @@ async function handleCustomerMessage(message: Message): Promise<void> {
   const body = extractBody(message);
   if (!body && !unsupportedMedia) return;
 
-  const phone = normalizePhone(jid);
+  const phone = rememberJid(jid);
 
   // Bloqueado permanentemente via !botoff — ignora silenciosamente
   if (botConfig.blocked.includes(phone)) {
@@ -561,6 +596,14 @@ async function handleCustomerMessage(message: Message): Promise<void> {
 
     const result = await callMadieApi(phone, combined);
 
+    // O atendente pode ter assumido a conversa (PAUSE_WORD) enquanto a IA
+    // ainda gerava essa resposta — nesse caso a resposta chegou atrasada e
+    // não deve mais ser enviada por cima do atendente.
+    if (pausedPhones.has(phone)) {
+      console.log(`[BOT] Resposta da IA descartada para ${phone} — atendente assumiu enquanto gerava`);
+      return;
+    }
+
     if (!result) {
       await sendText(jid, "Ops, tive um problema técnico. Tente novamente em instantes! 😅").catch(
         () => {}
@@ -591,15 +634,6 @@ async function handleCustomerMessage(message: Message): Promise<void> {
 }
 
 async function handleAttendantMessage(message: Message): Promise<void> {
-  // Diagnóstico temporário — mostra os dados brutos de toda mensagem enviada
-  // pelo próprio número (fromMe), pra achar por que PAUSE_WORD/END_WORD/!botoff
-  // às vezes não fazem efeito. Remover depois de confirmado o que está acontecendo.
-  console.log(
-    `[DEBUG fromMe] from=${message.from} chatId=${JSON.stringify(message.chatId)} ` +
-    `to=${message.to} body=${JSON.stringify(extractBody(message))} id=${message.id} ` +
-    `ignorado=${shouldIgnore(message)}`
-  );
-
   if (shouldIgnore(message)) return;
 
   // Eco de mensagem automática do bot — ignorar
@@ -611,7 +645,7 @@ async function handleAttendantMessage(message: Message): Promise<void> {
   const body = extractBody(message);
   if (!body) return;
 
-  const phone = normalizePhone(getChatJid(message));
+  const phone = rememberJid(getChatJid(message));
   const bodyLower = body.toLowerCase().trim();
 
   // !botoff — desativa o bot permanentemente para este número
@@ -704,13 +738,17 @@ async function startBot(): Promise<void> {
       }
     });
 
-    client.onMessage(async (message) => {
-      await handleCustomerMessage(message).catch((e) => console.error("[onMessage]", e));
-    });
-
+    // Um único listener (onAnyMessage) pros dois fluxos — onMessage tem uma
+    // camada extra de processamento interna do wppconnect que atrasava a
+    // chegada de mensagens do cliente no console em comparação com as do
+    // atendente (que já usavam onAnyMessage).
     client.onAnyMessage(async (message) => {
-      if (!message.fromMe) return;
-      await handleAttendantMessage(message).catch((e) => console.error("[onAnyMessage]", e));
+      if (isDuplicateMessage(String(message.id))) return;
+      if (message.fromMe) {
+        await handleAttendantMessage(message).catch((e) => console.error("[onAnyMessage]", e));
+      } else {
+        await handleCustomerMessage(message).catch((e) => console.error("[onAnyMessage]", e));
+      }
     });
 
     starting = false;
