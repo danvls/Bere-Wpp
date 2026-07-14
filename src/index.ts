@@ -113,6 +113,10 @@ const recentMessageIdsQueue: string[] = [];
 const RECENT_MESSAGE_IDS_MAX = 500;
 
 function isDuplicateMessage(id: string): boolean {
+  // Logo após reescanear o QR, algumas mensagens chegam com id "undefined"
+  // (provavelmente eventos de sincronização inicial) — sem essa checagem,
+  // a 2ª mensagem seria tratada como duplicata da 1ª e descartada.
+  if (!id || id === "undefined") return false;
   if (recentMessageIds.has(id)) return true;
   recentMessageIds.add(id);
   recentMessageIdsQueue.push(id);
@@ -749,12 +753,6 @@ async function startBot(): Promise<void> {
     // isDuplicateMessage cobre o caso de qualquer um dos dois disparar mais
     // de uma vez para o mesmo id.
     client.onMessage(async (message) => {
-      // Diagnóstico temporário — confirmar se o evento bruto do wppconnect
-      // chega pra mensagens seguintes do mesmo chat, ou se para de disparar.
-      console.log(
-        `[DEBUG onMessage] id=${message.id} type=${message.type} chatId=${JSON.stringify(message.chatId)} ` +
-        `from=${message.from}`
-      );
       if (isDuplicateMessage(String(message.id))) return;
       await handleCustomerMessage(message).catch((e) => console.error("[onMessage]", e));
     });
