@@ -698,7 +698,6 @@ async function startBot(): Promise<void> {
     const newClient = await wppconnect.create({
       session: SESSION_NAME,
       folderNameToken: AUTH_DIR,
-      headless: true,
       // Sem isso, o wppconnect usa o Chrome instalado na máquina (se achar um)
       // em vez do Chromium do próprio Puppeteer — e o Chrome "de verdade" pode
       // ignorar headless dependendo de política/perfil, abrindo janela visível.
@@ -711,7 +710,15 @@ async function startBot(): Promise<void> {
       logQR: false,
       autoClose: 0,
       logger: wppconnectLogger,
-      puppeteerOptions: { args: ["--no-sandbox", "--disable-setuid-sandbox"] },
+      // Puppeteer >= 23.2 troca o modo headless padrão para o novo, que tem
+      // um bug confirmado (fechado como "não vamos corrigir" pelos
+      // mantenedores) deixando conexão/recebimento de mensagem mais lentos
+      // no Windows: https://github.com/puppeteer/puppeteer/issues/13145
+      // "shell" força o binário headless antigo, sem esse problema.
+      puppeteerOptions: {
+        headless: "shell",
+        args: ["--no-sandbox", "--disable-setuid-sandbox"],
+      },
       catchQR: (_base64Qr, asciiQR) => {
         console.log("\n[BOT] Escaneie o QR code abaixo com o WhatsApp:\n");
         console.log(asciiQR);
