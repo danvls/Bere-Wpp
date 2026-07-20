@@ -63,6 +63,21 @@ Enviamos para todo o Brasil!
 
 Se precisar de ajuda pra escolher o tamanho ideal, é só nos contar o que você vai embalar que a gente te ajuda por aqui.`;
 
+// Enviada logo em seguida da mensagem de primeiro contato — ajuda o cliente
+// a direcionar o assunto de cara, já que muitos se perdiam sem saber o que
+// perguntar pra IA.
+const FIRST_CONTACT_MENU = `Podemos ajudar em alguma dessas coisas? Só nos dizer o tópico:
+
+1. Orçamento de sacolas
+2. Já sou cliente / Refazer um Pedido
+3. Tive problemas no site
+4. Dúvidas em relação à arte
+5. Rastrear um pedido
+6. Calcular frete
+7. Prazos
+8. Quantidade mínima
+9. Outra dúvida`;
+
 function loadConfig(): void {
   try {
     if (fs.existsSync(CONFIG_FILE)) {
@@ -97,8 +112,8 @@ const lastInteraction: Record<string, { text: string; ts: number }> = {};
 
 const messageBuffer: Record<string, string[]> = {};
 const debounceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
-const DEBOUNCE_MIN_MS = 3000;
-const DEBOUNCE_MAX_MS = 7000;
+const DEBOUNCE_MIN_MS = 4000;
+const DEBOUNCE_MAX_MS = 8000;
 
 // IDs de mensagens enviadas automaticamente pelo bot.
 // Usados para distinguir, em onAnyMessage, o que o bot mandou (ignorar) do
@@ -541,6 +556,14 @@ async function handleCustomerMessage(message: Message): Promise<void> {
     return;
   }
 
+  // Atendente já assumiu essa conversa (ex: mandou um Oii antes mesmo da
+  // cliente escrever) — nunca manda mensagem automática por cima, nem a de
+  // primeiro contato.
+  if (pausedPhones.has(phone)) {
+    console.log(`[ESC] Mensagem ignorada de ${phone} — em atendimento humano`);
+    return;
+  }
+
   // Primeiro contato: manda a mensagem padrão direto, sem passar pela IA.
   // As próximas mensagens desse número seguem o fluxo normal (com IA).
   if (!botConfig.greeted.includes(phone)) {
@@ -548,11 +571,13 @@ async function handleCustomerMessage(message: Message): Promise<void> {
     saveConfig();
     console.log(`[MSG] ${phone}: <primeiro contato — mensagem padrão enviada>`);
     await sendText(jid, FIRST_CONTACT_MESSAGE).catch(() => {});
-    return;
-  }
-
-  if (pausedPhones.has(phone)) {
-    console.log(`[ESC] Mensagem ignorada de ${phone} — em atendimento humano`);
+    await sendText(jid, FIRST_CONTACT_MENU).catch(() => {});
+    // Registra as duas mensagens no histórico da IA — sem isso, quando o
+    // cliente responder só com o número do tópico (ex: "1"), a IA não teria
+    // contexto nenhum sobre o que esse número significa.
+    axios
+      .post(`${API_URL}/notify`, { phone, mensagem: `${FIRST_CONTACT_MESSAGE}\n\n${FIRST_CONTACT_MENU}` })
+      .catch((e) => console.warn("[MSG] Falha ao registrar primeiro contato no histórico:", e.message));
     return;
   }
 
